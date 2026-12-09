@@ -5,26 +5,44 @@
 mod bench {
     use qx_cpu::act::{quantize_q8_0, quantize_q8_k, Q80, Q8K};
     use qx_cpu::dot::{avx2, avx512, isa, Isa};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
 
-    fn pin(cpu: usize) {
+    fn allowed_cpus() -> Vec<usize> {
         unsafe {
             let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(cpu, &mut set);
-            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+                return Vec::new();
+            }
+            (0..libc::CPU_SETSIZE as usize).filter(|&cpu| libc::CPU_ISSET(cpu, &set)).collect()
         }
     }
 
-    /// `f` over every row of `buf` split across `nt` threads, pinned to cpu 0..nt; GB/s of weight bytes.
-    fn bench<A: Sync>(buf: &[u8], rb: usize, act: &[A], f: unsafe fn(&[u8], &[A]) -> f32, nt: usize) -> f64 {
+    fn pin(cpu: usize) -> bool {
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut set);
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+        }
+    }
+
+    /// `f` over every row of `buf` split across `nt` threads, pinned to eligible CPUs; returns (GB/s, all_pinned).
+    fn bench<A: Sync>(buf: &[u8], rb: usize, act: &[A], f: unsafe fn(&[u8], &[A]) -> f32, nt: usize, cpus: &[usize]) -> (f64, bool) {
         let rows = buf.len() / rb;
         let per = rows / nt;
         let rem = rows % nt;
+        let pinned_ok = AtomicBool::new(!cpus.is_empty());
         let t = Instant::now();
         std::thread::scope(|sc| {
             for tid in 0..nt {
+                let cpu = cpus.get(tid % cpus.len().max(1)).copied();
+                let pinned_ok = &pinned_ok;
                 sc.spawn(move || {
-                    pin(tid);
+                    if let Some(c) = cpu {
+                        if !pin(c) {
+                            pinned_ok.store(false, Ordering::Relaxed);
+                        }
+                    }
                     let start = tid * per + tid.min(rem);
                     let end = start + per + usize::from(tid < rem);
                     let mut acc = 0f32;
@@ -35,7 +53,15 @@ mod bench {
                 });
             }
         });
-        (rows * rb) as f64 / t.elapsed().as_secs_f64() / 1e9
+        ((rows * rb) as f64 / t.elapsed().as_secs_f64() / 1e9, pinned_ok.load(Ordering::Relaxed))
+    }
+
+    fn print_row(name: &str, kernel: &str, nt: usize, (gbps, pinned): (f64, bool)) {
+        if pinned {
+            println!("| {name} | {kernel} | {nt} | {gbps:.1} |");
+        } else {
+            println!("| {name} | {kernel} (unpinned) | {nt} | {gbps:.1} |");
+        }
     }
 
     pub fn run() {
@@ -53,20 +79,30 @@ mod bench {
         quantize_q8_k(&x, &mut qk);
         quantize_q8_0(&x[..640], &mut q0);
 
+        let cpus = allowed_cpus();
+        let avx2_on = is_x86_feature_detected!("avx2");
         let avx512_on = isa() == Isa::Avx512;
         let cpu_has_avx512 = is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vnni")
             && is_x86_feature_detected!("avx512vl");
-        let note = match (avx512_on, cpu_has_avx512) {
-            (true, _) => "",
-            (false, true) => " (AVX-512 not selected)",
-            (false, false) => " (no AVX-512 on this CPU)",
+        let note = match (avx512_on, cpu_has_avx512, avx2_on) {
+            (true, _, _) => "",
+            (false, true, _) => " (AVX-512 not selected)",
+            (false, false, true) => " (no AVX-512 on this CPU)",
+            (false, false, false) => " (no AVX2 or AVX-512 on this CPU)",
         };
         println!("kernel set: {:?}{}", isa(), note);
+        if cpus.is_empty() {
+            eprintln!("dotbench: sched_getaffinity returned no eligible CPUs; workers will run unpinned");
+        }
         println!("| format | kernel | threads | GB/s |\n|---|---|---|---|");
 
-        let max = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let max = if !cpus.is_empty() {
+            cpus.len()
+        } else {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+        };
         let mut nts = vec![1usize];
         let cap = 16.min(max);
         if cap > 1 {
@@ -86,10 +122,12 @@ mod bench {
         ];
         for (name, rb, scalar, a2, a5) in qk_cases {
             for &nt in &nts {
-                println!("| {name} | scalar | {nt} | {:.1} |", bench(&buf, rb, &qk, scalar, nt));
-                println!("| {name} | avx2 | {nt} | {:.1} |", bench(&buf, rb, &qk, a2, nt));
+                print_row(name, "scalar", nt, bench(&buf, rb, &qk, scalar, nt, &cpus));
+                if avx2_on {
+                    print_row(name, "avx2", nt, bench(&buf, rb, &qk, a2, nt, &cpus));
+                }
                 if let (true, Some(k)) = (avx512_on, a5) {
-                    println!("| {name} | avx512 | {nt} | {:.1} |", bench(&buf, rb, &qk, k, nt));
+                    print_row(name, "avx512", nt, bench(&buf, rb, &qk, k, nt, &cpus));
                 }
             }
         }
@@ -101,10 +139,12 @@ mod bench {
         ];
         for (name, rb, scalar, a2, a5) in q80_cases {
             for &nt in &nts {
-                println!("| {name} | scalar | {nt} | {:.1} |", bench(&buf, rb, &q0, scalar, nt));
-                println!("| {name} | avx2 | {nt} | {:.1} |", bench(&buf, rb, &q0, a2, nt));
+                print_row(name, "scalar", nt, bench(&buf, rb, &q0, scalar, nt, &cpus));
+                if avx2_on {
+                    print_row(name, "avx2", nt, bench(&buf, rb, &q0, a2, nt, &cpus));
+                }
                 if let (true, Some(k)) = (avx512_on, a5) {
-                    println!("| {name} | avx512 | {nt} | {:.1} |", bench(&buf, rb, &q0, k, nt));
+                    print_row(name, "avx512", nt, bench(&buf, rb, &q0, k, nt, &cpus));
                 }
             }
         }

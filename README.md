@@ -96,7 +96,10 @@ no concurrent comparison. Quality, teacher-forced on the same ids against the f3
 
 Requirements:
 
-- Linux x86-64 with AVX2 or better (the CPU pool uses AVX-512 VNNI when present, else AVX2, else scalar);
+- Linux x86-64 with AVX2 or better (the CPU pool selects AVX-512 when F, BW, VNNI and VL are all present, else
+  AVX2, else scalar; note that the default build uses `-C target-cpu=native` in `.cargo/config.toml`, so a binary
+  built on a newer CPU is not portable to a weaker host even with runtime dispatch or `QX_CPU_ISA=scalar` — build on
+  the deployment host or explicitly override `target-cpu` for its baseline);
 - an NVIDIA GPU: developed and measured on an RTX 5090 (sm_120); the kernels also build for the RTX 40 series
   (sm_89) and the RTX 30 series (sm_86), see "Other GPUs" below;
 - CUDA 13 (`nvcc` at `/usr/local/cuda-13.3/bin`, or set `QX_NVCC`);

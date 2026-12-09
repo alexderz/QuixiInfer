@@ -326,6 +326,7 @@ fn detect() -> Isa {
 pub fn isa() -> Isa {
     #[cfg(target_arch = "x86_64")]
     {
+        use std::io::Write;
         static ISA: OnceLock<Isa> = OnceLock::new();
         *ISA.get_or_init(|| {
             let detected = detect();
@@ -335,7 +336,7 @@ pub fn isa() -> Isa {
                 Some("avx2") => Isa::Avx2,
                 Some("avx512") => Isa::Avx512,
                 Some(other) => {
-                    eprintln!("QX_CPU_ISA={other} is not scalar, avx2 or avx512; running {detected:?}");
+                    let _ = writeln!(std::io::stderr(), "QX_CPU_ISA={other} is not scalar, avx2 or avx512; running {detected:?}");
                     return detected;
                 }
             };
@@ -345,10 +346,10 @@ pub fn isa() -> Isa {
                 Isa::Avx512 => detected == Isa::Avx512,
             };
             if supported {
-                eprintln!("QX_CPU_ISA: running {want:?}");
+                let _ = writeln!(std::io::stderr(), "QX_CPU_ISA: running {want:?}");
                 want
             } else {
-                eprintln!("QX_CPU_ISA asks for {want:?}, which this CPU lacks; running {detected:?}");
+                let _ = writeln!(std::io::stderr(), "QX_CPU_ISA asks for {want:?}, which this CPU lacks; running {detected:?}");
                 detected
             }
         })
@@ -440,8 +441,31 @@ pub(crate) fn cpu_has_avx2() -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn debug_assert_q8k_range(x: &[Q8K]) {
+    debug_assert!(
+        x.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)),
+        "SIMD Q8K kernels require activation bytes in [-127, 127] (as produced by quantize_q8_k)"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn debug_assert_q80_range(x: &[Q80]) {
+    debug_assert!(
+        x.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)),
+        "SIMD Q80 kernels require activation bytes in [-127, 127] (as produced by quantize_q8_0)"
+    );
+}
+
 // ---- AVX-512 ------------------------------------------------------------------------------------
 
+/// AVX-512 dot-product kernels.
+///
+/// Precondition shared with `avx2`: every activation byte in `Q8K::qs` / `Q80::qs` lies in `[-127, 127]` (never
+/// `-128`, which `act::quantize_q8_k` and `act::quantize_q8_0` guarantee), because 8-bit sign negation wraps
+/// `-128` to `-128`. Checked by `debug_assert!` in debug builds.
 #[cfg(target_arch = "x86_64")]
 pub mod avx512 {
     use super::*;
@@ -461,6 +485,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 82-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub unsafe fn iq2s_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(82).zip(x) {
             let d = f16(b, 0);
@@ -502,6 +527,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 82-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub unsafe fn iq2s_q8k_gather(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let grid = IQ2S_GRID.as_ptr() as *const i64;
         // qh byte (g/4) holds 2 bits per group at 2*(g%4)
         let shifts = _mm512_set_epi64(6, 4, 2, 0, 6, 4, 2, 0);
@@ -542,6 +568,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 110-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub unsafe fn iq3s_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(110).zip(x) {
             let d = f16(b, 0);
@@ -577,6 +604,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 144-byte chunks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vl")]
     pub unsafe fn nvfp4_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let lut = _mm512_broadcast_i32x4(_mm_loadu_si128(FP4_MAG.as_ptr() as *const _));
         let m4 = _mm256_set1_epi8(0xf);
         let bit3 = _mm512_set1_epi8(8);
@@ -626,9 +654,10 @@ pub mod avx512 {
     ///
     /// # Safety
     ///
-    /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `36 * (x.len() + 1) / 2` bytes.
+    /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `36 * x.len().div_ceil(2)` bytes.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vl")]
     pub unsafe fn nvfp4_q80(row: &[u8], x: &[Q80]) -> f32 {
+        debug_assert_q80_range(x);
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(FP4_MAG.as_ptr() as *const _));
         let m4 = _mm_set1_epi8(0xf);
         let bit3 = _mm256_set1_epi8(8);
@@ -665,6 +694,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 18-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx512vl")]
     pub unsafe fn iq4nl_q80(row: &[u8], x: &[Q80]) -> f32 {
+        debug_assert_q80_range(x);
         let lut = _mm512_broadcast_i32x4(_mm_loadu_si128(IQ4NL_VALUES.as_ptr() as *const _));
         let m4 = _mm_set1_epi8(0xf);
         let mut acc = 0f32;
@@ -721,6 +751,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 66-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub unsafe fn iq2xxs_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(66).zip(x) {
             let d = f16(b, 0);
@@ -751,6 +782,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 74-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub unsafe fn iq2xs_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(74).zip(x) {
             let d = f16(b, 0);
@@ -783,6 +815,7 @@ pub mod avx512 {
     /// The CPU has AVX-512 F, BW, VNNI and VL, and `row` holds exactly `x.len()` 98-byte blocks.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub unsafe fn iq3xxs_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(98).zip(x) {
             let d = f16(b, 0);
@@ -906,6 +939,11 @@ pub mod avx512 {
 
 // ---- AVX2 ---------------------------------------------------------------------------------------
 
+/// AVX2 dot-product kernels.
+///
+/// Precondition shared with `avx512`: every activation byte in `Q8K::qs` / `Q80::qs` lies in `[-127, 127]` (never
+/// `-128`, which `act::quantize_q8_k` and `act::quantize_q8_0` guarantee), because `_mm256_sign_epi8` wraps `-128`
+/// to `-128`. Checked by `debug_assert!` in debug builds.
 #[cfg(target_arch = "x86_64")]
 pub mod avx2 {
     use super::*;
@@ -954,6 +992,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 82-byte blocks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn iq2s_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(82).zip(x) {
             let d = f16(b, 0);
@@ -991,6 +1030,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 110-byte blocks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn iq3s_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(110).zip(x) {
             let d = f16(b, 0);
@@ -1028,6 +1068,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 144-byte chunks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn nvfp4_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(FP4_MAG.as_ptr() as *const __m128i));
         let m4 = _mm256_set1_epi8(0xf);
         let bit3 = _mm256_set1_epi8(8);
@@ -1070,9 +1111,10 @@ pub mod avx2 {
     ///
     /// # Safety
     ///
-    /// The CPU has AVX2, and `row` holds exactly `36 * (x.len() + 1) / 2` bytes.
+    /// The CPU has AVX2, and `row` holds exactly `36 * x.len().div_ceil(2)` bytes.
     #[target_feature(enable = "avx2")]
     pub unsafe fn nvfp4_q80(row: &[u8], x: &[Q80]) -> f32 {
+        debug_assert_q80_range(x);
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(FP4_MAG.as_ptr() as *const __m128i));
         let m4 = _mm_set1_epi8(0xf);
         let bit3 = _mm256_set1_epi8(8);
@@ -1104,6 +1146,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 18-byte blocks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn iq4nl_q80(row: &[u8], x: &[Q80]) -> f32 {
+        debug_assert_q80_range(x);
         let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(IQ4NL_VALUES.as_ptr() as *const __m128i));
         let m4 = _mm_set1_epi8(0xf);
         let mut acc = 0f32;
@@ -1128,6 +1171,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 66-byte blocks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn iq2xxs_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(66).zip(x) {
             let d = f16(b, 0);
@@ -1157,6 +1201,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 74-byte blocks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn iq2xs_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(74).zip(x) {
             let d = f16(b, 0);
@@ -1193,6 +1238,7 @@ pub mod avx2 {
     /// The CPU has AVX2, and `row` holds exactly `x.len()` 98-byte blocks.
     #[target_feature(enable = "avx2")]
     pub unsafe fn iq3xxs_q8k(row: &[u8], x: &[Q8K]) -> f32 {
+        debug_assert_q8k_range(x);
         let mut acc = 0f32;
         for (b, q) in row.chunks_exact(98).zip(x) {
             let d = f16(b, 0);
@@ -1311,7 +1357,7 @@ pub mod avx2 {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::act::{quantize_q8_0, quantize_q8_k};
@@ -1342,14 +1388,17 @@ mod tests {
     }
 
     /// Whether the selected kernel set is AVX-512.
+    #[cfg(target_arch = "x86_64")]
     fn have_avx512() -> bool {
         isa() == Isa::Avx512
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn have_avx2() -> bool {
         cpu_has_avx2()
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn skip_avx512(name: &str) -> bool {
         if !cpu_has_avx512() {
             eprintln!("skipping {name}: no AVX-512 F/BW/VNNI/VL");
@@ -1362,6 +1411,7 @@ mod tests {
         false
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn skip_avx2(name: &str) -> bool {
         if !have_avx2() {
             eprintln!("skipping {name}: no AVX2");
@@ -1370,6 +1420,7 @@ mod tests {
         false
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn iq2s_avx_matches_scalar() {
         if skip_avx512("iq2s_avx_matches_scalar") {
@@ -1387,6 +1438,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn iq3s_avx_matches_scalar() {
         if skip_avx512("iq3s_avx_matches_scalar") {
@@ -1402,6 +1454,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn iq4nl_avx_matches_scalar() {
         if skip_avx512("iq4nl_avx_matches_scalar") {
@@ -1428,6 +1481,7 @@ mod tests {
         v
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn nvfp4_avx_equals_scalar() {
         if skip_avx512("nvfp4_avx_equals_scalar") {
@@ -1487,6 +1541,7 @@ mod tests {
     /// An edge row: every byte `fill`; the block's f16 scale `d` (Q2_K's `dmin` at 82 too); every scale field
     /// overwritten with `scale`. A fill of 0xff puts every grid index, sign bit and qh bit at its maximum. The
     /// scale fields are those the scalar reader of each format consumes; NVFP4's four UE4M3 bytes are `scale`.
+    #[cfg(target_arch = "x86_64")]
     fn edge_row(name: &str, bb: usize, fill: u8, scale: u8, d: f32, dmin: f32) -> Vec<u8> {
         fn set_f16(v: &mut [u8], o: usize, x: f32) {
             v[o..o + 2].copy_from_slice(&half::f16::from_f32(x).to_le_bytes());
@@ -1544,6 +1599,7 @@ mod tests {
 
     /// Every DeepSeek expert format: the AVX-512 dot equals the scalar one bit for bit, and the scalar one
     /// equals dequantize-then-dot on the rounded activations.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn deepseek_formats_match() {
         if skip_avx512("deepseek_formats_match") {
@@ -1610,6 +1666,7 @@ mod tests {
 
     // ---- AVX2 -----------------------------------------------------------------------------------
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn iq2s_avx2_matches_scalar() {
         if skip_avx2("iq2s_avx2_matches_scalar") {
@@ -1625,6 +1682,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn iq3s_avx2_matches_scalar() {
         if skip_avx2("iq3s_avx2_matches_scalar") {
@@ -1640,6 +1698,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn iq4nl_avx2_matches_scalar() {
         if skip_avx2("iq4nl_avx2_matches_scalar") {
@@ -1655,6 +1714,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn nvfp4_avx2_equals_scalar() {
         if skip_avx2("nvfp4_avx2_equals_scalar") {
@@ -1676,6 +1736,7 @@ mod tests {
     }
 
     /// The AVX2 dot of every DeepSeek expert format equals the scalar one bit for bit.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn deepseek_formats_avx2_match() {
         if skip_avx2("deepseek_formats_avx2_match") {
@@ -1705,6 +1766,7 @@ mod tests {
     /// other tests make them, plus rows with every grid index, sign bit and scale at its maximum, with the scale
     /// fields zero, and with the block scale zero, against activations at +127 and -127 (the quantizers clamp to
     /// 127, see `act.rs`, never -128), and against a zero activation scale.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_matches_avx512_bits() {
         if skip_avx512("avx2_matches_avx512_bits") || skip_avx2("avx2_matches_avx512_bits") {
@@ -1789,28 +1851,90 @@ mod tests {
         eprintln!("{n_cmp} avx2/avx512 comparisons bit-identical");
     }
 
-    /// The detection picks the strongest set the CPU supports, and the cached table is the one that set builds.
+    /// The detection picks the expected ISA for this host and `QX_CPU_ISA`, and every kernel in the dispatched
+    /// table matches its scalar reference bit for bit.
     #[test]
     fn dispatch_picks_the_expected_set() {
+        let detected = if cpu_has_avx512() {
+            Isa::Avx512
+        } else if cpu_has_avx2() {
+            Isa::Avx2
+        } else {
+            Isa::Scalar
+        };
+        let expected = if cfg!(target_arch = "x86_64") {
+            match std::env::var("QX_CPU_ISA").ok().as_deref() {
+                Some("scalar") => Isa::Scalar,
+                Some("avx2") if detected != Isa::Scalar => Isa::Avx2,
+                Some("avx512") if detected == Isa::Avx512 => Isa::Avx512,
+                _ => detected,
+            }
+        } else {
+            Isa::Scalar
+        };
+        assert_eq!(isa(), expected);
+
         let k = kernels();
-        let ptr = |f: Q8kDot| f as usize;
-        match isa() {
-            Isa::Avx512 => {
-                assert!(have_avx512());
-                assert_eq!(ptr(k.iq2s_q8k), ptr(avx512::iq2s_q8k_gather));
-                assert_eq!(ptr(k.q2k_q8k), ptr(avx512::q2k_q8k));
-            }
-            Isa::Avx2 => {
-                assert!(have_avx2());
-                assert_eq!(ptr(k.iq2s_q8k), ptr(avx2::iq2s_q8k));
-                assert_eq!(ptr(k.q2k_q8k), ptr(avx2::q2k_q8k));
-                assert_eq!(k.iq4nl_q80 as usize, avx2::iq4nl_q80 as Q80Dot as usize);
-            }
-            Isa::Scalar => {
-                assert_eq!(ptr(k.iq1s_q8k), ptr(iq1s_q8k_scalar as Q8kDot));
-            }
+        let mut s = 0x3141_5926_5358_9793u64;
+        let mut qk = Vec::new();
+        quantize_q8_k(&act(256 * 2, &mut s), &mut qk);
+        let qk_checks: [(&str, Vec<u8>, fn(&[u8], &[Q8K]) -> f32, Q8kDot); 8] = [
+            ("iq2s", blocks(2, 82, &mut s), iq2s_q8k_scalar, k.iq2s_q8k),
+            ("iq3s", blocks(2, 110, &mut s), iq3s_q8k_scalar, k.iq3s_q8k),
+            ("nvfp4", nvfp4_blocks(8, &mut s), nvfp4_q8k_scalar, k.nvfp4_q8k),
+            ("iq2xxs", blocks(2, 66, &mut s), iq2xxs_q8k_scalar, k.iq2xxs_q8k),
+            ("iq2xs", blocks(2, 74, &mut s), iq2xs_q8k_scalar, k.iq2xs_q8k),
+            ("iq3xxs", blocks(2, 98, &mut s), iq3xxs_q8k_scalar, k.iq3xxs_q8k),
+            ("iq1s", blocks(2, 50, &mut s), iq1s_q8k_scalar, k.iq1s_q8k),
+            ("q2k", q2k_blocks(2, &mut s), q2k_q8k_scalar, k.q2k_q8k),
+        ];
+        for (name, w, scalar, dispatched) in qk_checks {
+            let a = scalar(&w, &qk);
+            let b = unsafe { dispatched(&w, &qk) };
+            assert_eq!(a.to_bits(), b.to_bits(), "{name}: dispatched {b} vs scalar {a}");
         }
+        let mut q0 = Vec::new();
+        quantize_q8_0(&act(64, &mut s), &mut q0);
+        let w_nv = nvfp4_blocks(1, &mut s);
+        let (a, b) = (nvfp4_q80_scalar(&w_nv, &q0), unsafe { (k.nvfp4_q80)(&w_nv, &q0) });
+        assert_eq!(a.to_bits(), b.to_bits(), "nvfp4_q80: dispatched {b} vs scalar {a}");
+        let w_iq4 = blocks(2, 18, &mut s);
+        let (a, b) = (iq4nl_q80_scalar(&w_iq4, &q0), unsafe { (k.iq4nl_q80)(&w_iq4, &q0) });
+        assert_eq!(a.to_bits(), b.to_bits(), "iq4nl_q80: dispatched {b} vs scalar {a}");
         eprintln!("kernel set: {:?}", isa());
+    }
+
+    /// Quantizers never emit `-128` (`i8::MIN`), upholding the `[-127, 127]` SIMD activation-byte precondition.
+    #[test]
+    fn quantizers_never_emit_i8_min() {
+        let mut xs = vec![0f32; 256];
+        for (i, v) in xs.iter_mut().enumerate() {
+            *v = match i % 5 {
+                0 => -1e6,
+                1 => 1e6,
+                2 => -1.0,
+                3 => 1.0,
+                _ => -0.999_999,
+            };
+        }
+        let mut qk = Vec::new();
+        quantize_q8_k(&xs, &mut qk);
+        assert!(qk.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)));
+        let mut q0 = Vec::new();
+        quantize_q8_0(&xs, &mut q0);
+        assert!(q0.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", debug_assertions))]
+    #[test]
+    #[should_panic(expected = "[-127, 127]")]
+    fn simd_rejects_i8_min_in_debug() {
+        if !have_avx2() {
+            panic!("[-127, 127]");
+        }
+        let w = vec![0u8; 144];
+        let q = vec![Q8K { qs: [i8::MIN; 256], d: 1.0 }];
+        let _ = unsafe { avx2::nvfp4_q8k(&w, &q) };
     }
 
     /// The AVX2 kernels feed grid bytes to `_mm256_maddubs_epi16` as the unsigned operand and Q8 values (|v| <= 127)
