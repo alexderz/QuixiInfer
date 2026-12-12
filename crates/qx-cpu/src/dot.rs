@@ -1923,6 +1923,11 @@ mod tests {
         let mut q0 = Vec::new();
         quantize_q8_0(&xs, &mut q0);
         assert!(q0.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)));
+        // Tiny negative inputs whose scale reciprocal overflows to +inf must also stay in [-127, 127].
+        quantize_q8_k(&[-1e-37f32; 256], &mut qk);
+        assert!(qk.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)));
+        quantize_q8_0(&[-1e-37f32; 32], &mut q0);
+        assert!(q0.iter().all(|q| q.qs.iter().all(|&v| v != i8::MIN)));
     }
 
     #[cfg(all(target_arch = "x86_64", debug_assertions))]
